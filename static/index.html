@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Transfer</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0; --mut:#94a3b8; --acc:#3b82f6; --ok:#22c55e; --err:#ef4444; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--txt); }
+  main { max-width: 900px; margin: 0 auto; padding: 32px 16px; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  .sub { color: var(--mut); margin: 0 0 24px; font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 40px; text-align: center; cursor: pointer; transition: .15s; }
+  #drop.over { border-color: var(--acc); background: #1d4ed822; }
+  #drop strong { color: var(--acc); }
+  button { background: var(--acc); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--txt); }
+  button.danger { background: transparent; border: 1px solid var(--err); color: var(--err); }
+  button:disabled { opacity: .4; cursor: default; }
+  .item { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .item:last-child { border-bottom: 0; }
+  .row { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+  .name { font-weight: 600; word-break: break-all; }
+  .meta { color: var(--mut); font-size: 12px; margin-top: 4px; }
+  .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; width: 0; background: var(--acc); transition: width .2s; }
+  .done .bar > div { background: var(--ok); }
+  .error .meta { color: var(--err); }
+  .actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .empty { color: var(--mut); font-size: 14px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  a { color: inherit; text-decoration: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>File Transfer</h1>
+  <p class="sub" id="info">Carregando…</p>
+
+  <div class="card">
+    <div id="drop">
+      <div><strong>Clique para escolher</strong> ou arraste arquivos aqui</div>
+      <div class="meta">Upload em pedaços e retomável: se cair, selecione o mesmo arquivo de novo e ele continua de onde parou.</div>
+      <input type="file" id="picker" multiple hidden>
+    </div>
+    <div id="queue"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><h2>Arquivos</h2><button class="ghost" onclick="loadFiles()">Atualizar</button></div>
+    <div id="files"><p class="empty">Nenhum arquivo ainda.</p></div>
+  </div>
+</main>
+
+<script>
+let CFG = { chunk_size: 32 * 1024 * 1024 };
+let TOKEN = localStorage.getItem("gft_token") || "";
+const MAX_RETRIES = 20;
+
+// ---------- utilitários ----------
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
+}
+function fmtTime(s) {
+  if (!isFinite(s)) return "—";
+  s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+  return (h ? h + "h " : "") + (h || m ? m + "m " : "") + ss + "s";
+}
+function esc(s) { return s.replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, TOKEN ? { Authorization: "Bearer " + TOKEN } : {});
+  const res = await fetch(path, opts);
+  if (res.status === 401) { askToken(); throw new Error("Token inválido"); }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const d = body.detail; const err = new Error(typeof d === "string" ? d : d?.message || res.statusText);
+    err.status = res.status; err.detail = d; throw err;
+  }
+  return body;
+}
+function askToken() {
+  const t = prompt("Este servidor exige token de acesso:");
+  if (t != null) { TOKEN = t.trim(); localStorage.setItem("gft_token", TOKEN); }
+}
+
+// Envia um pedaço com XHR (para ter progresso do upload)
+function putChunk(uploadId, offset, blob, onProgress, xhrRef) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhrRef.current = xhr;
+    xhr.open("PUT", `/api/uploads/${uploadId}?offset=${offset}`);
+    if (TOKEN) xhr.setRequestHeader("Authorization", "Bearer " + TOKEN);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = e => onProgress(e.loaded);
+    xhr.onload = () => {
+      let body = {}; try { body = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+      else { const e = new Error(body.detail?.message || body.detail || xhr.statusText); e.status = xhr.status; reject(e); }
+    };
+    xhr.onerror = () => reject(new Error("Falha de rede"));
+    xhr.onabort = () => { const e = new Error("Pausado"); e.aborted = true; reject(e); };
+    xhr.send(blob);
+  });
+}
+
+// ---------- upload ----------
+class Upload {
+  constructor(file) {
+    this.file = file;
+    this.key = "gft_up:" + [file.name, file.size, file.lastModified].join("|");
+    this.paused = false; this.xhr = { current: null };
+    this.el = document.createElement("div"); this.el.className = "item";
+    this.el.innerHTML = `
+      <div class="row"><div class="name">${esc(file.name)}</div>
+        <div class="actions"><button class="ghost" data-a="pause">Pausar</button><button class="danger" data-a="cancel">Cancelar</button></div></div>
+      <div class="bar"><div></div></div><div class="meta">Preparando…</div>`;
+    this.bar = this.el.querySelector(".bar > div"); this.meta = this.el.querySelector(".meta");
+    this.btnPause = this.el.querySelector('[data-a="pause"]'); this.btnCancel = this.el.querySelector('[data-a="cancel"]');
+    this.btnPause.onclick = () => this.togglePause();
+    this.btnCancel.onclick = () => this.cancel();
+    document.getElementById("queue").prepend(this.el);
+  }
+
+  setProgress(done, extra = "") {
+    const pct = this.file.size ? done / this.file.size * 100 : 100;
+    this.bar.style.width = pct.toFixed(2) + "%";
+    this.meta.textContent = `${fmtBytes(done)} de ${fmtBytes(this.file.size)} (${pct.toFixed(1)}%) ${extra}`;
+  }
+
+  async start() {
+    try {
+      // Retoma upload anterior do mesmo arquivo, se existir
+      let st = null; const saved = localStorage.getItem(this.key);
+      if (saved) { try { st = await api(`/api/uploads/${saved}`); } catch { localStorage.removeItem(this.key); } }
+      if (!st) {
+        st = await api("/api/uploads", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: this.file.name, size: this.file.size, content_type: this.file.type || null }) });
+        localStorage.setItem(this.key, st.upload_id);
+      } else if (st.received > 0) {
+        this.meta.textContent = `Retomando de ${fmtBytes(st.received)}…`;
+      }
+      this.id = st.upload_id;
+      await this.loop(st.received);
+    } catch (e) { this.fail(e); }
+  }
+
+  async loop(received) {
+    const chunk = CFG.chunk_size; let retries = 0;
+    const t0 = performance.now(), startBytes = received;
+    while (received < this.file.size) {
+      if (this.paused) return;
+      const end = Math.min(received + chunk, this.file.size);
+      try {
+        const st = await putChunk(this.id, received, this.file.slice(received, end), loaded => {
+          const now = received + loaded, secs = (performance.now() - t0) / 1000;
+          const speed = (now - startBytes) / secs;
+          this.setProgress(now, `· ${fmtBytes(speed)}/s · falta ${fmtTime((this.file.size - now) / speed)}`);
+        }, this.xhr);
+        received = st.received; retries = 0;
+      } catch (e) {
+        if (e.aborted || this.paused) return;
+        if (e.status === 401 || e.status === 404) throw e;
+        if (++retries > MAX_RETRIES) throw e;
+        this.meta.textContent = `Erro (${e.message}). Tentando de novo em ${Math.min(retries * 2, 30)}s…`;
+        await sleep(Math.min(retries * 2, 30) * 1000);
+        // Pergunta ao servidor quanto realmente chegou e continua dali
+        try { received = (await api(`/api/uploads/${this.id}`)).received; } catch (e2) { if (e2.status === 404) throw e2; }
+      }
+    }
+    this.meta.textContent = "Finalizando…";
+    await api(`/api/uploads/${this.id}/complete`, { method: "POST" });
+    localStorage.removeItem(this.key);
+    this.el.classList.add("done"); this.bar.style.width = "100%";
+    this.meta.textContent = `Concluído · ${fmtBytes(this.file.size)}`;
+    this.btnPause.remove(); this.btnCancel.textContent = "Fechar"; this.btnCancel.className = "ghost";
+    this.btnCancel.onclick = () => this.el.remove();
+    loadFiles();
+  }
+
+  async togglePause() {
+    if (!this.paused) {
+      this.paused = true; this.xhr.current?.abort();
+      this.btnPause.textContent = "Continuar"; this.meta.textContent += " · pausado";
+    } else {
+      this.paused = false; this.btnPause.textContent = "Pausar";
+      try { await this.loop((await api(`/api/uploads/${this.id}`)).received); } catch (e) { this.fail(e); }
+    }
+  }
+
+  async cancel() {
+    this.paused = true; this.xhr.current?.abort();
+    if (this.id) await api(`/api/uploads/${this.id}`, { method: "DELETE" }).catch(() => {});
+    localStorage.removeItem(this.key); this.el.remove();
+  }
+
+  fail(e) {
+    if (e.aborted) return;
+    this.el.classList.add("error"); this.meta.textContent = "Erro: " + e.message;
+    this.btnPause.textContent = "Tentar de novo"; this.paused = true;
+  }
+}
+
+function handleFiles(list) { for (const f of list) new Upload(f).start(); }
+
+// ---------- lista de arquivos ----------
+async function loadFiles() {
+  const box = document.getElementById("files");
+  try {
+    const files = await api("/api/files");
+    if (!files.length) { box.innerHTML = '<p class="empty">Nenhum arquivo ainda.</p>'; return; }
+    const q = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
+    box.innerHTML = files.map(f => `
+      <div class="item"><div class="row">
+        <div><div class="name">${esc(f.filename)}</div>
+          <div class="meta">${fmtBytes(f.size)} · ${new Date(f.uploaded_at * 1000).toLocaleString("pt-BR")}</div></div>
+        <div class="actions">
+          <a href="/api/files/${f.id}/download${q}" download><button>Baixar</button></a>
+          <button class="ghost" onclick="copyLink('${f.id}')">Copiar link</button>
+          <button class="danger" onclick="delFile('${f.id}')">Excluir</button>
+        </div></div></div>`).join("");
+  } catch (e) { box.innerHTML = `<p class="empty">Erro ao carregar: ${esc(e.message)}</p>`; }
+}
+function copyLink(id) {
+  const q = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
+  navigator.clipboard.writeText(location.origin + `/api/files/${id}/download${q}`);
+}
+async function delFile(id) {
+  if (!confirm("Excluir este arquivo?")) return;
+  await api(`/api/files/${id}`, { method: "DELETE" }).catch(e => alert(e.message));
+  loadFiles();
+}
+
+// ---------- init ----------
+const drop = document.getElementById("drop"), picker = document.getElementById("picker");
+drop.onclick = () => picker.click();
+picker.onchange = () => { handleFiles(picker.files); picker.value = ""; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); handleFiles(e.dataTransfer.files); };
+window.onbeforeunload = e => { if (document.querySelector("#queue .item:not(.done)")) e.preventDefault(); };
+
+(async () => {
+  CFG = await api("/api/config");
+  if (CFG.auth_required && !TOKEN) askToken();
+  document.getElementById("info").textContent =
+    `Limite por arquivo: ${CFG.max_file_size ? fmtBytes(CFG.max_file_size) : "sem limite"} · ` +
+    `Espaço livre no servidor: ${fmtBytes(CFG.disk_free)} · Pedaços de ${fmtBytes(CFG.chunk_size)}`;
+  loadFiles();
+})();
+</script>
+</body>
+</html>

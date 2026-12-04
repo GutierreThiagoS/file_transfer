@@ -1,0 +1,32 @@
+<component name="InspectionProjectProfileManager">
+  <profile version="1.0">
+    <option name="myName" value="Project Default" />
+    <inspection_tool class="PyPackageRequirementsInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ignoredPackages">
+        <list>
+          <option value="requests" />
+          <option value="aniso8601" />
+          <option value="annotated-types" />
+          <option value="blinker" />
+          <option value="click" />
+          <option value="et-xmlfile" />
+          <option value="Flask" />
+          <option value="Flask-Cors" />
+          <option value="itsdangerous" />
+          <option value="Jinja2" />
+          <option value="openpyxl" />
+          <option value="pydantic" />
+          <option value="pydantic_core" />
+          <option value="PyJWT" />
+          <option value="pyodbc" />
+          <option value="python-dotenv" />
+          <option value="pytz" />
+          <option value="typing-inspection" />
+          <option value="typing_extensions" />
+          <option value="tzdata" />
+          <option value="Werkzeug" />
+        </list>
+      </option>
+    </inspection_tool>
+  </profile>
+</component>
